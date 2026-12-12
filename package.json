@@ -1,6 +1,6 @@
 {
   "name": "pi-tiny-compact",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Compaction for Pi, written on the session's prompt cache",
   "license": "MIT",
   "type": "module",
@@ -8,6 +8,7 @@
   "files": [
     "index.ts",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -24,8 +25,8 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.6.0",
-    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@types/node": "^22.19.19",
     "typescript": "^7.0.2"
   },

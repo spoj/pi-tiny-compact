@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import tinyCompact, { INSTRUCTION } from "../index.ts";
 
-const usage = { input: 10, output: 20, cacheRead: 30, cacheWrite: 0, totalTokens: 60 };
+const usage = { input: 10, output: 20, cacheRead: 30, cacheWrite: 0, totalTokens: 60, cost: { total: 0.01 } };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 // codex: 272,000 window - 16,384 default reserve - 50,000 keepRecentTokens
 const PRECOMPUTE_AT = 205_616;
@@ -15,7 +15,7 @@ const entry = (id: string, role: string) => ({
 const lastRequest = [entry("s", "system"), entry("u", "user"), entry("a1", "assistant"), entry("r1", "toolResult")];
 
 // file: the session file's entries, which outlive the extension across restarts.
-const session = (file: any[] = []) => {
+const session = (file: any[] = [], hasAppendUsage = true) => {
   const handlers: Record<string, (event: any, ctx: any) => any> = {};
   const settings: Record<string, any> = { compaction: { keepRecentTokens: 50_000 } };
   tinyCompact({
@@ -23,9 +23,10 @@ const session = (file: any[] = []) => {
     getSettings: () => settings,
     getThinkingLevel: () => "high",
     setSessionName: (name: string) => { file.push({ type: "session_info", name }); },
+    appendUsage: hasAppendUsage ? (record: object) => { file.push({ type: "usage", ...record }); } : undefined,
   } as never);
 
-  const requests: Array<{ context: any; options: any; finish: (response: unknown) => void }> = [];
+  const requests: Array<{ model: unknown; context: any; options: any; finish: (response: unknown) => void }> = [];
   const state = {
     tokens: 0,
     entries: [...lastRequest, entry("a2", "assistant"), entry("r2", "toolResult")] as any[],
@@ -47,10 +48,10 @@ const session = (file: any[] = []) => {
     },
     getContextUsage: () => ({ tokens: state.tokens, contextWindow: 272_000 }),
     modelRegistry: {
-      streamSimple: (_model: unknown, context: unknown, options: unknown) => {
+      streamSimple: (model: unknown, context: unknown, options: unknown) => {
         let finish!: (response: unknown) => void;
         const result = new Promise((resolve) => { finish = resolve; });
-        requests.push({ context, options, finish });
+        requests.push({ model, context, options, finish });
         return { result: () => result };
       },
     },
@@ -62,20 +63,21 @@ const session = (file: any[] = []) => {
     compact: () => { state.compactions++; },
   };
 
+  const prepare = (event: Record<string, unknown> = {}) => handlers.session_before_compact({
+    reason: "threshold",
+    signal: new AbortController().signal,
+    preparation: { tokensBefore: 260_000 },
+    ...event,
+  }, ctx);
   return {
-    handlers, settings, state, ctx, requests,
+    handlers, settings, state, ctx, requests, prepare, file,
     turnEnd: (tokens: number, outcome = "completed", entries: unknown[] = []) => {
       state.tokens = tokens;
       return handlers.turn_end({ outcome, entries }, ctx);
     },
     // As in Pi, a compaction is saved before session_compact fires.
     compact: async (event: Record<string, unknown> = {}) => {
-      const result = await handlers.session_before_compact({
-        reason: "threshold",
-        signal: new AbortController().signal,
-        preparation: { tokensBefore: 260_000 },
-        ...event,
-      }, ctx);
+      const result = await prepare(event);
       if (result.compaction) {
         const compactionEntry = { type: "compaction", ...result.compaction };
         file.push(compactionEntry);
@@ -83,8 +85,10 @@ const session = (file: any[] = []) => {
       }
       return result;
     },
-    reply: async (text: string, stopReason = "stop", errorMessage?: string) => {
-      requests.at(-1)!.finish({ content: [{ type: "text", text }], stopReason, usage, errorMessage });
+    reply: async (text: string, stopReason = "stop", errorMessage?: string, extra: object = {}) => {
+      requests.at(-1)!.finish({
+        provider: "openai-codex", model: "gpt", content: [{ type: "text", text }], stopReason, usage, errorMessage, ...extra,
+      });
       await flush();
     },
   };
@@ -109,6 +113,26 @@ test("starts keepRecentTokens before Pi's threshold, as the last model request p
 
   s.turnEnd(250_000);
   assert.equal(s.requests.length, 1);
+});
+
+test("replays Pi's blocked-image placeholders and thinking budgets without changing the session", () => {
+  const s = session();
+  s.settings.images = { blockImages: true };
+  s.settings.thinkingBudgets = { high: 12_000 };
+  s.settings.transport = "sse";
+  const image = { type: "image", data: "secret", mimeType: "image/png" };
+  const text = { type: "text", text: "look" };
+  for (const i of [1, 3]) {
+    s.state.entries[i] = { ...lastRequest[i], messages: [{ ...lastRequest[i].messages[0], content: [text, image, image] }] };
+  }
+  s.turnEnd(210_000);
+  const { context, options } = s.requests[0];
+  assert.deepEqual(options.thinkingBudgets, { high: 12_000 });
+  assert.equal(options.transport, "sse");
+  for (const i of [1, 3]) {
+    assert.deepEqual(context.messages[i].content, [text, { type: "text", text: "Image reading is disabled." }]);
+    assert.deepEqual(s.state.entries[i].messages[0].content, [text, image, image]);
+  }
 });
 
 test("starts the background summary without appending a message to the conversation", () => {
@@ -146,6 +170,7 @@ test("the threshold applies the ready summary instantly and keeps everything fro
   assert.equal(compaction.firstKeptEntryId, "a2");
   assert.equal(compaction.tokensBefore, 260_000);
   assert.deepEqual(compaction.usage, usage);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["compaction"]);
   assert.equal(compaction.details.compactor, "pi-tiny-compact");
   assert.ok(compaction.details.waitedMs < 1_000);
   assert.equal(s.state.status, undefined);
@@ -207,6 +232,7 @@ test("a failed background summary is dropped quietly, and compaction writes its 
   const compacting = s.compact();
   assert.equal(s.requests.length, 2);
   await s.reply("Summary");
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
   assert.match((await compacting).compaction.summary, /^Compaction 1 of this session\.\n\nSummary/);
 });
 
@@ -225,6 +251,49 @@ test("retries per Pi's retry settings, then cancels with a warning instead of ru
   assert.deepEqual(await s.compact({ reason: "overflow" }), { cancel: true });
   assert.equal(s.requests.length, 2);
   assert.equal(s.state.notes[1], "Compaction failed: there is no model response to summarize up to");
+});
+
+test("empty usage adds no entry; an unusable paid response does", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  await s.reply("", "error", "invalid request", { usage: { totalTokens: 0, cost: { total: 0 } } });
+  assert.equal(s.file.length, 0);
+  const compacting = s.compact();
+  await s.reply("Incomplete", "length");
+  assert.deepEqual(await compacting, { cancel: true });
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage"]);
+});
+
+test("a retry stays on the original model and records only the failed attempt separately", async () => {
+  const s = session();
+  s.settings.retry = { maxRetries: 1, baseDelayMs: 1 };
+  const compacting = s.compact();
+  s.ctx.model = { ...s.ctx.model, id: "other" };
+  await s.reply("", "error", "rate limited", { responseModel: "served" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(s.requests[1].model, s.requests[0].model);
+  await s.reply("Summary");
+  await compacting;
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
+  assert.equal(s.file[0].model, "served");
+  assert.equal(s.file[0].provider, "openai-codex");
+  assert.equal(s.file[0].usage, usage);
+});
+
+test("a rejected foreground summary counts once; a rejected background summary is reusable", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  await s.reply("Background");
+  await s.prepare();
+  s.handlers.session_compact_failed({}, s.ctx);
+  assert.equal(s.file.length, 0);
+  const focused = s.prepare({ customInstructions: "focus" });
+  await s.reply("Foreground");
+  await focused;
+  s.handlers.session_compact_failed({}, s.ctx);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage"]);
+  assert.match((await s.compact()).compaction.summary, /Background/);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
 });
 
 test("waits for a running summary; Esc stops waiting but keeps it running", async () => {
@@ -246,13 +315,44 @@ test("waits for a running summary; Esc stops waiting but keeps it running", asyn
 test("a focused /compact writes a fresh summary with that focus", async () => {
   const s = session();
   s.turnEnd(210_000);
-  await s.reply("Background summary");
+  await s.reply("Background summary", "stop", undefined, { responseModel: "served" });
 
   const focused = s.compact({ reason: "manual", customInstructions: " the auth flow " });
   assert.equal(s.requests.length, 2);
   assert.equal(s.requests[1].context.messages.at(-1).content, `${INSTRUCTION}\n\nFocus the summary on: the auth flow`);
   await s.reply("Auth summary");
   assert.match((await focused).compaction.summary, /^Compaction 1 of this session\.\n\nAuth summary/);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["compaction", "usage"]);
+  assert.equal(s.file[1].kind, "pi-tiny-compact");
+  assert.equal(s.file[1].model, "served");
+});
+
+test("without pi.appendUsage a focused compaction still saves its own usage", async () => {
+  const s = session([], false);
+  s.turnEnd(210_000);
+  await s.reply("Background");
+  const focused = s.compact({ customInstructions: "focus" });
+  await s.reply("Focused");
+  assert.equal((await focused).compaction.usage, usage);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["compaction"]);
+});
+
+test("only a completed, unused background summary is charged on tree navigation or shutdown", async () => {
+  for (const event of ["session_tree", "session_shutdown"]) {
+    const s = session();
+    s.turnEnd(210_000);
+    await s.reply("Discard me");
+    s.handlers[event]({}, s.ctx);
+    s.handlers.session_shutdown({}, s.ctx);
+    assert.deepEqual(s.file.map((entry) => entry.type), ["usage"]);
+    assert.equal(s.file[0].model, "gpt");
+
+    const late = session();
+    late.turnEnd(210_000);
+    late.handlers[event]({}, late.ctx);
+    await late.reply("Too late");
+    assert.deepEqual(late.file, []);
+  }
 });
 
 test("tree navigation discards the background summary until the next turn", () => {
@@ -269,8 +369,10 @@ test("tree navigation discards the background summary until the next turn", () =
 const idle = (t: any) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const s = session();
+  s.ctx.model.promptCache.long = 300; // Keep the clock deterministic even with PI_CACHE_RETENTION=long.
   // The last request was sent at 0, and its response finished a minute later.
-  s.state.branch = [{ id: "a", type: "message", message: { role: "assistant", timestamp: 0 }, timestamp: new Date(60_000).toISOString() }];
+  const message = { role: "assistant", provider: "openai-codex", model: "gpt", responseModel: "served", timestamp: 0 };
+  s.state.branch = [{ id: "a", type: "message", message, timestamp: new Date(60_000).toISOString() }];
   s.turnEnd(210_000);
   return s;
 };
@@ -280,11 +382,26 @@ test("applies the summary when the idle prompt cache expires, after cache-warmin
   await s.reply("Summary");
   s.handlers.agent_settled({}, s.ctx);
   t.mock.timers.tick(270_000);
-  s.state.branch.push({ id: "w", type: "usage", kind: "cache_warm", timestamp: new Date(270_000).toISOString() });
+  s.state.branch.push({ type: "usage", kind: "cache_warm", provider: "openai-codex", model: "served", timestamp: new Date().toISOString() });
   t.mock.timers.tick(299_999);
   await flush();
   assert.equal(s.state.compactions, 0);
   t.mock.timers.tick(1);
+  await flush();
+  assert.equal(s.state.compactions, 1);
+});
+
+test("a late cache warm while waiting for a summary postpones idle compaction; other usage does not", async (t) => {
+  const s = idle(t);
+  s.handlers.agent_settled({}, s.ctx);
+  t.mock.timers.tick(301_000);
+  s.state.branch.push({ type: "usage", kind: "cache_warm", provider: "openai-codex", model: "served", timestamp: new Date().toISOString() });
+  t.mock.timers.tick(1_000);
+  s.state.branch.push({ type: "usage", kind: "cache_warm", provider: "openai-codex", model: "other", timestamp: new Date().toISOString() });
+  s.state.branch.push({ type: "usage", kind: "pi-tiny-compact", provider: "openai-codex", model: "served", timestamp: new Date().toISOString() });
+  await s.reply("Summary");
+  assert.equal(s.state.compactions, 0);
+  t.mock.timers.tick(299_000);
   await flush();
   assert.equal(s.state.compactions, 1);
 });
@@ -314,6 +431,16 @@ test("times the idle prompt cache from when the last request was sent, not when 
   t.mock.timers.tick(1);
   await flush();
   assert.equal(s.state.compactions, 1);
+});
+
+test("switching models does not apply the old cache's idle timer to the new model", async (t) => {
+  const s = idle(t);
+  await s.reply("Summary");
+  s.handlers.agent_settled({}, s.ctx);
+  s.ctx.model = { ...s.ctx.model, id: "other" };
+  t.mock.timers.tick(300_000);
+  await flush();
+  assert.equal(s.state.compactions, 0);
 });
 
 test("leaves idle sessions alone on models without a prompt cache lifetime", async (t) => {
