@@ -1,5 +1,5 @@
 import { getPromptCacheTtlMs, retryAssistantCall, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
-import { convertToLlm, DEFAULT_COMPACTION_SETTINGS, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, DEFAULT_COMPACTION_SETTINGS, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 // Pi's built-in retry defaults.
 const DEFAULT_MAX_RETRIES = 3;
@@ -37,6 +37,7 @@ interface Summary extends Call {
 interface Job {
   summary: Promise<Summary | undefined>;
   controller: AbortController;
+  isStale(branch: SessionEntry[]): boolean;
   ready?: Summary;
 }
 
@@ -118,10 +119,23 @@ export default function tinyCompact(pi: ExtensionAPI) {
   };
 
   // Best effort: when this fails, compaction writes the summary itself.
-  const start = (ctx: ExtensionContext): Job => {
+  const start = (ctx: ExtensionContext, firstKeptEntryId: string): Job => {
     const controller = new AbortController();
+    // Pi commits boundary drafts after turn_end. An edit to the summarized prefix or a new
+    // compaction changes what we must replay; edits to retained messages don't.
+    const seen = ctx.sessionManager.getBranch().length;
     const started: Job = {
       controller,
+      isStale(branch) {
+        const edited = new Set<string>();
+        for (const entry of branch.slice(seen)) {
+          if (entry.type === "compaction") return true;
+          if (entry.type === "context_edit") edited.add(entry.targetId);
+        }
+        if (!edited.size) return false;
+        const cut = branch.findLastIndex((entry) => entry.id === firstKeptEntryId);
+        return cut < 0 || branch.slice(0, cut).some((entry) => edited.has(entry.id));
+      },
       summary: summarize(ctx, undefined, controller.signal).then(
         (summary) => {
           if (job !== started) return undefined;
@@ -165,13 +179,14 @@ export default function tinyCompact(pi: ExtensionAPI) {
     const keep = override?.keepRecentTokens ?? settings?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
     const threshold = usage.contextWindow - reserve;
     if (usage.tokens <= threshold - keep) return;
-    job = start(ctx);
+    job = start(ctx, event.messageEntryId);
   });
 
   // Every compaction is written here; returning nothing would run Pi's own.
   pi.on("session_before_compact", async (event, ctx) => {
     const focus = event.customInstructions?.trim();
     const waitStart = Date.now();
+    if (job?.isStale(event.branchEntries)) reset(ctx);
     // Esc stops waiting; the background summary keeps running for the next attempt.
     let summary = job && !focus ? await Promise.race([job.summary, untilAborted(event.signal)]) : undefined;
     if (!summary && !event.signal.aborted) {

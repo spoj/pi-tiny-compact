@@ -27,10 +27,11 @@ const session = (file: any[] = [], hasAppendUsage = true) => {
   } as never);
 
   const requests: Array<{ model: unknown; context: any; options: any; finish: (response: unknown) => void }> = [];
+  const entries = [...lastRequest, entry("a2", "assistant"), entry("r2", "toolResult")];
   const state = {
     tokens: 0,
-    entries: [...lastRequest, entry("a2", "assistant"), entry("r2", "toolResult")] as any[],
-    branch: [] as any[],
+    entries: entries as any[],
+    branch: entries.map(({ sourceEntry }) => sourceEntry) as any[],
     idle: true,
     status: undefined as string | undefined,
     notes: [] as string[],
@@ -67,13 +68,14 @@ const session = (file: any[] = [], hasAppendUsage = true) => {
     reason: "threshold",
     signal: new AbortController().signal,
     preparation: { tokensBefore: 260_000 },
+    branchEntries: state.branch,
     ...event,
   }, ctx);
   return {
     handlers, settings, state, ctx, requests, prepare, file,
     turnEnd: (tokens: number, outcome = "completed", entries: unknown[] = []) => {
       state.tokens = tokens;
-      return handlers.turn_end({ outcome, entries }, ctx);
+      return handlers.turn_end({ outcome, entries, messageEntryId: "a2" }, ctx);
     },
     // As in Pi, a compaction is saved before session_compact fires.
     compact: async (event: Record<string, unknown> = {}) => {
@@ -174,6 +176,43 @@ test("the threshold applies the ready summary instantly and keeps everything fro
   assert.equal(compaction.details.compactor, "pi-tiny-compact");
   assert.ok(compaction.details.waitedMs < 1_000);
   assert.equal(s.state.status, undefined);
+});
+
+test("an edit to the summarized prefix discards the old summary and replays the edited projection", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  await s.reply("Outdated");
+  s.state.branch.push({ type: "context_edit", targetId: "u", replacement: null });
+  s.state.entries[1] = { ...s.state.entries[1], messages: [] };
+  const compacting = s.compact();
+  assert.equal(s.requests.length, 2);
+  assert.ok(!s.requests[1].context.messages.some((m: any) => m.content === "u"));
+  await s.reply("Updated");
+  assert.match((await compacting).compaction.summary, /Updated/);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
+});
+
+test("edits to the retained suffix, including recovery omissions, leave a summary reusable", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  s.state.branch.push({ type: "context_edit", targetId: "r2", replacement: null });
+  await s.reply("Still current");
+  assert.match((await s.compact({ reason: "overflow" })).compaction.summary, /Still current/);
+  assert.equal(s.requests.length, 1);
+});
+
+test("an intervening boundary compaction cancels stale work without waiting for it", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  const compaction = { type: "compaction", id: "c", summary: "Other summary" };
+  const next = entry("a3", "assistant");
+  s.state.branch.push(compaction, next.sourceEntry);
+  s.state.entries = [{ sourceEntry: compaction, messages: [{ role: "compactionSummary", summary: compaction.summary }] }, next];
+  const compacting = s.compact();
+  assert.equal(s.requests[0].options.signal.aborted, true);
+  assert.equal(s.requests.length, 2);
+  await s.reply("New prefix");
+  assert.equal((await compacting).compaction.firstKeptEntryId, "a3");
 });
 
 test("a compaction names the session with the summary's title line, which stays in the summary", async () => {
