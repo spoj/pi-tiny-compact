@@ -472,11 +472,45 @@ test("times the idle prompt cache from when the last request was sent, not when 
   assert.equal(s.state.compactions, 1);
 });
 
+test("keeps warming rather than requesting idle compaction with a stale summary", async (t) => {
+  const s = idle(t);
+  await s.reply("Summary");
+  s.state.branch.push({ type: "compaction" });
+  assert.equal(s.handlers.cache_warming_decision({}, s.ctx), undefined);
+  t.mock.timers.tick(300_000);
+  assert.equal(s.state.compactions, 0);
+});
+
+test("uses the routed model's cache lifetime for a virtual selection", async (t) => {
+  const s = idle(t);
+  const physical = s.ctx.model;
+  s.ctx.model = { provider: "router", id: "auto", api: "pi-virtual" } as any;
+  Object.assign(s.ctx.modelRegistry, { find: (provider: string, model: string) =>
+    provider === physical.provider && model === physical.id ? physical : undefined });
+  await s.reply("Summary");
+  assert.deepEqual(s.handlers.cache_warming_decision({}, s.ctx), { action: "stop" });
+  t.mock.timers.tick(299_999);
+  assert.equal(s.state.compactions, 0);
+  t.mock.timers.tick(1);
+  assert.equal(s.state.compactions, 1);
+});
+
+test("a switch to a virtual model leaves the previous model's cache alone", async (t) => {
+  const s = idle(t);
+  await s.reply("Summary");
+  s.ctx.model = { provider: "router", id: "auto", api: "pi-virtual" } as any;
+  s.state.branch.push({ type: "model_change", provider: "router", modelId: "auto" });
+  assert.equal(s.handlers.cache_warming_decision({}, s.ctx), undefined);
+  t.mock.timers.tick(300_000);
+  assert.equal(s.state.compactions, 0);
+});
+
 test("switching models does not apply the old cache's idle timer to the new model", async (t) => {
   const s = idle(t);
   await s.reply("Summary");
   s.handlers.agent_settled({}, s.ctx);
   s.ctx.model = { ...s.ctx.model, id: "other" };
+  assert.equal(s.handlers.cache_warming_decision({}, s.ctx), undefined);
   t.mock.timers.tick(300_000);
   await flush();
   assert.equal(s.state.compactions, 0);
@@ -487,6 +521,7 @@ test("leaves idle sessions alone on models without a prompt cache lifetime", asy
   s.ctx.model = { provider: "openai-codex", id: "gpt" } as any;
   await s.reply("Summary");
   s.handlers.agent_settled({}, s.ctx);
+  assert.equal(s.handlers.cache_warming_decision({}, s.ctx), undefined);
   t.mock.timers.tick(3_600_000);
   await flush();
   assert.equal(s.state.compactions, 0);

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.10.1]
+
+- Invalidate background summaries after edits to the summarized history or a newer compaction.
+- Only stop cache warming when the ready summary can be applied on expiry. Use the responding model's cache lifetime for virtual selections.
+
 ## [0.10.0]
 
 - Summary requests respect Pi's blocked-image setting, thinking budgets and transport.

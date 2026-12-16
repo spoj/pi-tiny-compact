@@ -54,7 +54,7 @@ For example, to compact a 1M-context model at 250,000 tokens and start its summa
 
 Providers keep a prompt cache for a few minutes, and the first request after it expires re-caches the whole context. When a session with a summary stays idle that long, the extension applies the summary first, so the next request re-caches the summary and recent messages instead.
 
-The cache lifetime is the model's `promptCache` for the retention in use (`PI_CACHE_RETENTION`), counted from when the last request was sent or the last matching refresh finished. The extension checks again when a background summary finishes, so a late refresh still counts. After a model switch, the old cache's expiry no longer triggers compaction. Without a declared cache lifetime there is no idle compaction; a `modelOverrides` entry in `models.json` can declare one.
+The cache lifetime is the model's `promptCache` for the retention in use (`PI_CACHE_RETENTION`), counted from when the last request was sent or the last matching refresh finished. The extension checks again when a background summary finishes, so a late refresh still counts. For virtual models it uses the physical model that answered. A model switch cancels the old expiry. Without a known lifetime it leaves Pi's cache warming alone and skips idle compaction; a `modelOverrides` entry in `models.json` can declare one.
 
 Pi's idle cache warming (`cacheWarming: "idle"`, the default) would keep refreshing that cache for up to 30 minutes, since it prices a miss as re-caching the whole context. Once a summary is ready, a miss costs only the summary and recent messages, so the extension stops the idle refreshes and the summary applies when the cache expires. Refreshes while the agent is working are left alone.
 

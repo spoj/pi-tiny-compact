@@ -223,24 +223,35 @@ export default function tinyCompact(pi: ExtensionAPI) {
     };
   });
 
-  // The first request after the prompt cache expires re-caches the whole context, so apply the summary first.
-  const applyWhenCacheExpires = (ctx: ExtensionContext) => {
-    clearTimeout(timer);
-    // A refresh may finish while the summary is running. Check again when it's ready.
-    if (!job?.ready || !ctx.isIdle() || pi.getSettings().compaction?.enabled === false || !ctx.model) return;
-    const ttl = getPromptCacheTtlMs(ctx.model, undefined);
-    if (ttl === undefined) return;
+  // Stop idle warming only when we can apply the summary as that same prompt cache expires.
+  const idleCacheExpiry = (ctx: ExtensionContext) => {
+    const selected = ctx.model;
+    if (!job?.ready || !ctx.isIdle() || pi.getSettings().compaction?.enabled === false || !selected) return;
     const branch = ctx.sessionManager.getBranch();
-    const last = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
+    if (job.isStale(branch)) return;
+    const last = branch.findLastIndex((entry) => entry.type === "model_change" ||
+      (entry.type === "message" && entry.message.role === "assistant"));
     const request = branch[last];
     if (request?.type !== "message" || request.message.role !== "assistant") return;
     const { provider, model, responseModel, timestamp } = request.message;
-    if (provider !== ctx.model.provider || model !== ctx.model.id) return;
+    // A virtual selection routes to a physical model. The latter owns the cache.
+    const physical = selected.api === "pi-virtual" ? ctx.modelRegistry.find(provider, model) : selected;
+    if (!physical || physical.provider !== provider || physical.id !== model) return;
+    const ttl = getPromptCacheTtlMs(physical, undefined);
+    if (ttl === undefined) return;
     // Pi records refreshes under the served model ID, which may differ from the selected one.
     const warm = branch.slice(last + 1).findLast((entry) => entry.type === "usage" && entry.kind === "cache_warm" &&
       entry.provider === provider && entry.model === (responseModel ?? model));
     const usedAt = warm ? Date.parse(warm.timestamp) : timestamp;
-    const wait = usedAt + ttl - Date.now();
+    return usedAt + ttl;
+  };
+
+  const applyWhenCacheExpires = (ctx: ExtensionContext) => {
+    clearTimeout(timer);
+    // A refresh may finish while the summary is running. Check again when it's ready.
+    const expiry = idleCacheExpiry(ctx);
+    if (expiry === undefined) return;
+    const wait = expiry - Date.now();
     if (wait > 0) {
       timer = setTimeout(() => applyWhenCacheExpires(ctx), wait);
       timer.unref();
@@ -250,10 +261,8 @@ export default function tinyCompact(pi: ExtensionAPI) {
   };
 
   pi.on("agent_settled", (_event, ctx) => applyWhenCacheExpires(ctx));
-  // Pi keeps an idle session's cache warm when a miss would cost more: the whole context, cached again. With a summary
-  // ready, a miss costs only the summary and what follows it, so let the cache expire and the summary apply.
   pi.on("cache_warming_decision", (_event, ctx) => {
-    if (job?.ready && ctx.isIdle() && pi.getSettings().compaction?.enabled !== false) return { action: "stop" };
+    if (idleCacheExpiry(ctx) !== undefined) return { action: "stop" };
   });
   // A cancelled compaction can reuse the background summary, but not a fresh foreground one.
   const notSaved = () => {
