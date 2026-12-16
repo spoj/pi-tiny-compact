@@ -22,7 +22,7 @@ Summary requests that fail transiently are retried per Pi's `retry` settings. If
 
 Summary requests skip extensions' `context`, `context_with_system` and `before_provider_request` handlers. Changes made there, a model switch, or a virtual model routing a direct request differently can cause a cache miss.
 
-Summaries start with `Compaction <n> of this session.`, then a title line, `# <title>`, saying what the session is about now, and use Pi's sections (Goal, Constraints & Preferences, Progress, Key Decisions, Next Steps, Critical Context). A summary updates the earlier summaries it covers rather than summarizing them. Each summary ends with the session file's path, so the agent can look up details that it dropped.
+Summaries start with `Compaction <n> of this session.` and a `# <title>` line. We use [Codex's local compaction prompt](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md) to ask for a handoff: progress, decisions, constraints, next steps and references. The model chooses the format after the title. Each summary ends with the session file's path so the agent can look up omitted details.
 
 ## Settings
 
@@ -82,3 +82,7 @@ The compacted entries stay in the session file; `/tree` returns to them with the
 npm ci
 npm run check
 ```
+
+## License
+
+The extension code is [MIT](LICENSE). The compaction prompt comes from OpenAI Codex, Copyright 2025 OpenAI, under [Apache 2.0](LICENSE-Codex). We add instructions for the title and a summary-only reply.

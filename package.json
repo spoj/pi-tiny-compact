@@ -2,14 +2,15 @@
   "name": "pi-tiny-compact",
   "version": "0.10.2",
   "description": "Compaction for Pi, written on the session's prompt cache",
-  "license": "MIT",
+  "license": "(MIT AND Apache-2.0)",
   "type": "module",
   "main": "index.ts",
   "files": [
     "index.ts",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-Codex"
   ],
   "scripts": {
     "test": "node --test test/index.test.ts",

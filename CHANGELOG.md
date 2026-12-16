@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Use Codex's handoff prompt instead of requiring fixed summary sections. Session titles and transcript links stay the same.
+
 ## [0.10.2]
 
 - Use Pi's own retry settings and per-model token thresholds. Replace stale background work on the next completed turn.

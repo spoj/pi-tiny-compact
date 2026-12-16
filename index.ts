@@ -1,27 +1,21 @@
 import { getPromptCacheTtlMs, retryAssistantCall, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import { convertToLlm, SettingsManager, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
-export const INSTRUCTION = `Summarize the conversation above for context compaction.
+// OpenAI Codex, Copyright 2025 OpenAI (Apache-2.0, see LICENSE-Codex).
+// We append the last two instructions for session naming and summary-only replies.
+export const INSTRUCTION = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
-Start the summary with a title line, \`# <title>\`, that names in a few words what the conversation is about now.
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
 
-Reply with only the summary: no tool calls, no further work, no preamble, nothing about this request or its rules.
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
 
-If what you summarize includes an earlier summary, carry forward what still matters, fold in what happened since, and drop what is obsolete.
+Start with a title line, \`# <title>\`, naming what the conversation is about now.
 
-Use these sections and omit empty ones:
-
-## Goal
-## Constraints & Preferences
-## Progress
-### Done
-### In Progress
-### Blocked
-## Key Decisions
-## Next Steps
-## Critical Context
-
-Quote the user's instructions and preferences verbatim where wording matters. Preserve exact file paths, commands, identifiers, and error messages. Be concise.`;
+Reply with only the summary. No tool calls or further work.`;
 
 type Call = Pick<AssistantMessage, "provider" | "model" | "responseModel" | "usage">;
 
