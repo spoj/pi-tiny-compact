@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.10.2]
+
+- Use Pi's own retry settings and per-model token thresholds. Replace stale background work on the next completed turn.
+
 ## [0.10.1]
 
 - Invalidate background summaries after edits to the summarized history or a newer compaction.

@@ -192,6 +192,20 @@ test("an edit to the summarized prefix discards the old summary and replays the 
   assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
 });
 
+test("a stale summary does not block precomputation on the next completed turn", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  await s.reply("Outdated");
+  s.state.branch.push({ type: "context_edit", targetId: "u", replacement: null });
+  s.state.entries[1] = { ...s.state.entries[1], messages: [] };
+  s.turnEnd(210_000);
+  assert.equal(s.requests.length, 2);
+  assert.equal(s.state.status, "compact:running");
+  await s.reply("Current");
+  assert.match((await s.compact()).compaction.summary, /Current/);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
+});
+
 test("edits to the retained suffix, including recovery omissions, leave a summary reusable", async () => {
   const s = session();
   s.turnEnd(210_000);

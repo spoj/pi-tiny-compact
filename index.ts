@@ -1,9 +1,5 @@
 import { getPromptCacheTtlMs, retryAssistantCall, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
-import { convertToLlm, DEFAULT_COMPACTION_SETTINGS, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-
-// Pi's built-in retry defaults.
-const DEFAULT_MAX_RETRIES = 3;
-const DEFAULT_RETRY_BASE_DELAY_MS = 2_000;
+import { convertToLlm, SettingsManager, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export const INSTRUCTION = `Summarize the conversation above for context compaction.
 
@@ -100,12 +96,7 @@ export default function tinyCompact(pi: ExtensionAPI) {
         if (attempt.stopReason === "error" && !signal.aborted) recordUnused(attempt, "failed request");
         return attempt;
       },
-      {
-        enabled: retry?.enabled ?? true,
-        maxRetries: retry?.maxRetries ?? DEFAULT_MAX_RETRIES,
-        baseDelayMs: retry?.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-        maxAgentDelayMs: retry?.maxAgentDelayMs,
-      },
+      SettingsManager.inMemory({ retry }).getRetrySettings(),
       signal,
     );
     signal.throwIfAborted();
@@ -169,16 +160,14 @@ export default function tinyCompact(pi: ExtensionAPI) {
   // Pi compacts above contextWindow - reserveTokens. Starting keepRecentTokens earlier leaves that much
   // conversation to keep verbatim, and that much time for the summary to finish.
   pi.on("turn_end", (event, ctx) => {
-    if (event.outcome !== "completed" || job || !ctx.model) return;
-    const settings = pi.getSettings().compaction;
-    if (settings?.enabled === false) return;
+    if (event.outcome !== "completed" || !ctx.model) return;
+    // A stale job must not block a replacement until the next foreground compaction.
+    if (job?.isStale(ctx.sessionManager.getBranch())) reset(ctx);
+    if (job) return;
     const usage = ctx.getContextUsage();
     if (usage?.tokens == null) return;
-    const override = settings?.modelOverrides?.[`${ctx.model.provider}/${ctx.model.id}`];
-    const reserve = override?.reserveTokens ?? settings?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-    const keep = override?.keepRecentTokens ?? settings?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
-    const threshold = usage.contextWindow - reserve;
-    if (usage.tokens <= threshold - keep) return;
+    const settings = SettingsManager.inMemory({ compaction: pi.getSettings().compaction }).getCompactionSettings(ctx.model);
+    if (!settings.enabled || usage.tokens <= usage.contextWindow - settings.reserveTokens - settings.keepRecentTokens) return;
     job = start(ctx, event.messageEntryId);
   });
 
