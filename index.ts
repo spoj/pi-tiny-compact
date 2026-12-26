@@ -108,8 +108,8 @@ export default function tinyCompact(pi: ExtensionAPI) {
     ctx.ui.setStatus("compact", undefined);
   };
 
-  const currentBackground = (ctx: ExtensionContext, branch = ctx.sessionManager.getBranch()) => {
-    if (background?.isStale(branch)) clearBackground(ctx);
+  const currentBackground = (ctx: ExtensionContext, branch?: SessionEntry[]) => {
+    if (background?.isStale(branch ?? ctx.sessionManager.getBranch())) clearBackground(ctx);
     return background?.result;
   };
 
