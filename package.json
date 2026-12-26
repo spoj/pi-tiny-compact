@@ -1,6 +1,6 @@
 {
   "name": "pi-tiny-compact",
-  "version": "0.10.3",
+  "version": "0.10.4",
   "description": "Compaction for Pi, written on the session's prompt cache",
   "license": "(MIT AND Apache-2.0)",
   "type": "module",

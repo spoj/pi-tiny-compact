@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.10.4]
+
+- Separate idle cache-expiry calculation from triggering compaction so `cache_warming_decision` defers an expired compaction to a timer instead of invoking `ctx.compact()` synchronously.
+
 ## [0.10.3]
 
 - Use Codex's handoff prompt instead of requiring fixed summary sections. Session titles and transcript links stay the same.
