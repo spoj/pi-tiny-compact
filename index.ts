@@ -1,3 +1,4 @@
+import { aborted } from "node:util";
 import { getPromptCacheTtlMs, retryAssistantCall, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import { convertToLlm, SettingsManager, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -17,19 +18,16 @@ Start with a title line, \`# <title>\`, naming what the conversation is about no
 
 Reply with only the summary. No tool calls or further work.`;
 
+const COMPACTOR = "pi-tiny-compact";
 type Call = Pick<AssistantMessage, "provider" | "model" | "responseModel" | "usage">;
+type Summary = Call & { text: string; firstKeptEntryId: string };
+type Details = { compactor: string; waitedMs: number; sessionName?: string };
 
-interface Summary extends Call {
-  text: string;
-  firstKeptEntryId: string;
-}
-
-interface Job {
-  summary: Promise<Summary | undefined>;
+type Background = {
+  result: Promise<Summary | undefined> | Summary;
   controller: AbortController;
   isStale(branch: SessionEntry[]): boolean;
-  ready?: Summary;
-}
+};
 
 // Match Pi's request-time image filter, which runs after convertToLlm. Never edit stored messages.
 function blockImages(message: Message): Message {
@@ -42,37 +40,34 @@ function blockImages(message: Message): Message {
   return { ...message, content };
 }
 
-const untilAborted = (signal: AbortSignal) =>
-  new Promise<undefined>((resolve) => {
-    if (signal.aborted) resolve(undefined);
-    signal.addEventListener("abort", () => resolve(undefined), { once: true });
-  });
+// The latest response starts the verbatim suffix. Replay only its input so the provider can reuse the cache.
+function replayPrefix(ctx: ExtensionContext) {
+  const { entries } = ctx.sessionManager.buildSessionProjection();
+  const cut = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "assistant"));
+  if (cut < 0) return;
+  return { firstKeptEntryId: entries[cut].sourceEntry.id, prefix: entries.slice(0, cut) };
+}
 
 export default function tinyCompact(pi: ExtensionAPI) {
-  let job: Job | undefined;
-  let proposed: Summary | undefined;
+  let background: Background | undefined;
+  let foreground: Call | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   // Pi already counts saved compactions. Only record calls that won't appear on one (Pi 1.8+).
   const recordUnused = ({ provider, model, responseModel, usage }: Call, note: string) => {
     if (usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost?.total) {
-      pi.appendUsage?.({ kind: "pi-tiny-compact", provider, model: responseModel ?? model, usage, note });
+      pi.appendUsage?.({ kind: COMPACTOR, provider, model: responseModel ?? model, usage, note });
     }
   };
 
-  // The last model request's input plus one user message, with the agent's model and thinking level: the prompt
-  // cache covers all but that message, and the request fits the context window because the last one did.
-  // The last response stays verbatim.
-  const summarize = async (ctx: ExtensionContext, focus: string | undefined, signal: AbortSignal): Promise<Summary> => {
+  const summarize = async (ctx: ExtensionContext, signal: AbortSignal, focus?: string, replay = replayPrefix(ctx)): Promise<Summary> => {
     const selected = ctx.model;
     if (!selected) throw new Error("no model selected");
+    if (!replay) throw new Error("there is no model response to summarize up to");
     const { retry, thinkingBudgets, transport, images } = pi.getSettings();
-    const { entries } = ctx.sessionManager.buildSessionProjection();
-    const cut = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "assistant"));
-    if (cut < 0) throw new Error("there is no model response to summarize up to");
-    const content = focus ? `${INSTRUCTION}\n\nFocus the summary on: ${focus}` : INSTRUCTION;
-    const input = convertToLlm(entries.slice(0, cut).flatMap((entry) => entry.messages));
+    const input = convertToLlm(replay.prefix.flatMap((entry) => entry.messages));
     const messages = images?.blockImages ? input.map(blockImages) : input;
+    const content = focus ? `${INSTRUCTION}\n\nFocus the summary on: ${focus}` : INSTRUCTION;
     messages.push({ role: "user", content, timestamp: Date.now() });
     const level = pi.getThinkingLevel();
     const options = {
@@ -100,97 +95,90 @@ export default function tinyCompact(pi: ExtensionAPI) {
       throw new Error(response.errorMessage ?? `the model stopped with "${response.stopReason}"`);
     }
     const { provider, model, responseModel, usage } = response;
-    return { text, provider, model, responseModel, usage, firstKeptEntryId: entries[cut].sourceEntry.id };
+    return { text, provider, model, responseModel, usage, firstKeptEntryId: replay.firstKeptEntryId };
   };
 
-  // Best effort: when this fails, compaction writes the summary itself.
-  const start = (ctx: ExtensionContext, firstKeptEntryId: string): Job => {
-    const controller = new AbortController();
-    // Pi commits boundary drafts after turn_end. An edit to the summarized prefix or a new
-    // compaction changes what we must replay; edits to retained messages don't.
-    const seen = ctx.sessionManager.getBranch().length;
-    const started: Job = {
-      controller,
-      isStale(branch) {
-        const edited = new Set<string>();
-        for (const entry of branch.slice(seen)) {
-          if (entry.type === "compaction") return true;
-          if (entry.type === "context_edit") edited.add(entry.targetId);
-        }
-        if (!edited.size) return false;
-        const cut = branch.findLastIndex((entry) => entry.id === firstKeptEntryId);
-        return cut < 0 || branch.slice(0, cut).some((entry) => edited.has(entry.id));
-      },
-      summary: summarize(ctx, undefined, controller.signal).then(
-        (summary) => {
-          if (job !== started) return undefined;
-          started.ready = summary;
-          ctx.ui.setStatus("compact", "compact:ready");
-          applyWhenCacheExpires(ctx);
-          return summary;
-        },
-        () => {
-          if (job !== started) return undefined;
-          job = undefined;
-          ctx.ui.setStatus("compact", undefined);
-          return undefined;
-        },
-      ),
-    };
-    ctx.ui.setStatus("compact", "compact:running");
-    return started;
-  };
-
-  const reset = (ctx: ExtensionContext, saved?: Summary) => {
+  const clearBackground = (ctx: ExtensionContext, used = false) => {
     clearTimeout(timer);
-    const ready = job?.ready;
-    job?.controller.abort();
-    job = undefined;
-    proposed = undefined;
+    if (!background) return;
+    const { result, controller } = background;
+    background = undefined;
+    if (result instanceof Promise) controller.abort();
+    else if (!used) recordUnused(result, "discarded background summary");
     ctx.ui.setStatus("compact", undefined);
-    if (ready && ready !== saved) recordUnused(ready, "discarded background summary");
+  };
+
+  const currentBackground = (ctx: ExtensionContext, branch = ctx.sessionManager.getBranch()) => {
+    if (background?.isStale(branch)) clearBackground(ctx);
+    return background?.result;
   };
 
   // Pi compacts above contextWindow - reserveTokens. Starting keepRecentTokens earlier leaves that much
   // conversation to keep verbatim, and that much time for the summary to finish.
   pi.on("turn_end", (event, ctx) => {
-    if (event.outcome !== "completed" || !ctx.model) return;
-    // A stale job must not block a replacement until the next foreground compaction.
-    if (job?.isStale(ctx.sessionManager.getBranch())) reset(ctx);
-    if (job) return;
+    if (event.outcome !== "completed" || !ctx.model || currentBackground(ctx)) return;
     const usage = ctx.getContextUsage();
     if (usage?.tokens == null) return;
-    const settings = SettingsManager.inMemory({ compaction: pi.getSettings().compaction }).getCompactionSettings(ctx.model);
-    if (!settings.enabled || usage.tokens <= usage.contextWindow - settings.reserveTokens - settings.keepRecentTokens) return;
-    job = start(ctx, event.messageEntryId);
+    const { enabled, reserveTokens, keepRecentTokens } = SettingsManager.inMemory({ compaction: pi.getSettings().compaction }).getCompactionSettings(ctx.model);
+    if (!enabled || usage.tokens <= usage.contextWindow - reserveTokens - keepRecentTokens) return;
+    const replay = replayPrefix(ctx);
+    if (!replay) return;
+
+    // Boundary drafts commit after turn_end. Only a new compaction or an edit within this exact prefix invalidates it.
+    const prefix = new Set(replay.prefix.map(({ sourceEntry }) => sourceEntry.id));
+    const seen = ctx.sessionManager.getBranch().length;
+    const controller = new AbortController();
+    background = {
+      controller,
+      isStale: (branch) => branch.slice(seen).some((entry) => entry.type === "compaction" ||
+        (entry.type === "context_edit" && prefix.has(entry.targetId))),
+      result: summarize(ctx, controller.signal, undefined, replay).then((summary) => {
+        if (background?.controller !== controller) return;
+        background.result = summary;
+        ctx.ui.setStatus("compact", "compact:ready");
+        scheduleIdleCompaction(ctx);
+        return summary;
+      }, () => {
+        if (background?.controller === controller) clearBackground(ctx);
+        return undefined;
+      }),
+    };
+    ctx.ui.setStatus("compact", "compact:running");
   });
 
   // Every compaction is written here; returning nothing would run Pi's own.
   pi.on("session_before_compact", async (event, ctx) => {
+    const { branchEntries, signal } = event;
     const focus = event.customInstructions?.trim();
     const waitStart = Date.now();
-    if (job?.isStale(event.branchEntries)) reset(ctx);
+    const candidate = currentBackground(ctx, branchEntries);
+    let summary = focus ? undefined : candidate;
     // Esc stops waiting; the background summary keeps running for the next attempt.
-    let summary = job && !focus ? await Promise.race([job.summary, untilAborted(event.signal)]) : undefined;
-    if (!summary && !event.signal.aborted) {
-      summary = await summarize(ctx, focus, event.signal).catch((error: Error) => {
-        if (!event.signal.aborted) ctx.ui.notify(`Compaction failed: ${error.message}`, "warning");
+    if (summary instanceof Promise) summary = await Promise.race([summary, aborted(signal, signal).then(() => undefined)]);
+    if (!summary && !signal.aborted) {
+      summary = await summarize(ctx, signal, focus).catch((error: unknown) => {
+        if (!signal.aborted) ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : error}`, "warning");
         return undefined;
       });
+      foreground = summary;
     }
-    if (!summary || event.signal.aborted) return { cancel: true };
+    if (!summary || signal.aborted) return { cancel: true };
 
     // Rename only a session with no name or the name this extension set last, never one the user set.
     // Its compaction entries, on any branch, record the names it sets, so this survives restarts.
     const title = summary.text.match(/^# (.+)/)?.[1].trim();
     const name = ctx.sessionManager.getSessionName();
-    const lastSet = ctx.sessionManager.getEntries()
-      .map((entry) => entry.type === "compaction" && (entry.details as { sessionName?: string } | undefined)?.sessionName)
-      .findLast(Boolean);
+    const names = ctx.sessionManager.getEntries().filter((entry) => {
+      if (entry.type === "session_info") return true;
+      const details = entry.type === "compaction" ? entry.details as Details | undefined : undefined;
+      return details?.compactor === COMPACTOR && details.sessionName;
+    });
+    const prior = names.at(-2);
+    const ownsName = names.at(-1)?.type === "session_info" && prior?.type === "compaction" && (prior.details as Details).sessionName === name;
     const file = ctx.sessionManager.getSessionFile();
     const pointer = `Full transcript before this summary: ${file}`;
-    const text = `Compaction ${ctx.sessionManager.getBranch().filter((entry) => entry.type === "compaction").length + 1} of this session.\n\n${summary.text}`;
-    proposed = summary;
+    const number = branchEntries.filter((entry) => entry.type === "compaction").length + 1;
+    const text = `Compaction ${number} of this session.\n\n${summary.text}`;
     return {
       compaction: {
         summary: file && !text.includes(pointer) ? `${text}\n\n${pointer}` : text,
@@ -198,20 +186,22 @@ export default function tinyCompact(pi: ExtensionAPI) {
         tokensBefore: event.preparation.tokensBefore,
         usage: summary.usage,
         details: {
-          compactor: "pi-tiny-compact",
+          compactor: COMPACTOR,
           waitedMs: Date.now() - waitStart,
-          sessionName: title && (!name || name === lastSet) ? title : undefined,
-        },
+          sessionName: title && (!name || ownsName) ? title : undefined,
+        } satisfies Details,
       },
     };
   });
 
-  // Stop idle warming only when we can apply the summary as that same prompt cache expires.
-  const idleCacheExpiry = (ctx: ExtensionContext) => {
+  // Both expiry and the decision to stop warming depend on an applicable summary and a known cache lifetime.
+  const scheduleIdleCompaction = (ctx: ExtensionContext) => {
+    clearTimeout(timer);
     const selected = ctx.model;
-    if (!job?.ready || !ctx.isIdle() || pi.getSettings().compaction?.enabled === false || !selected) return;
+    if (!background || !ctx.isIdle() || pi.getSettings().compaction?.enabled === false || !selected) return;
     const branch = ctx.sessionManager.getBranch();
-    if (job.isStale(branch)) return;
+    const result = currentBackground(ctx, branch);
+    if (!result || result instanceof Promise) return;
     const last = branch.findLastIndex((entry) => entry.type === "model_change" ||
       (entry.type === "message" && entry.message.role === "assistant"));
     const request = branch[last];
@@ -225,42 +215,30 @@ export default function tinyCompact(pi: ExtensionAPI) {
     // Pi records refreshes under the served model ID, which may differ from the selected one.
     const warm = branch.slice(last + 1).findLast((entry) => entry.type === "usage" && entry.kind === "cache_warm" &&
       entry.provider === provider && entry.model === (responseModel ?? model));
-    const usedAt = warm ? Date.parse(warm.timestamp) : timestamp;
-    return usedAt + ttl;
+    const wait = (warm ? Date.parse(warm.timestamp) : timestamp) + ttl - Date.now();
+    if (wait > 0) timer = setTimeout(() => scheduleIdleCompaction(ctx), wait).unref();
+    else ctx.compact({ onComplete: () => ctx.ui.notify("Compacted the idle session because its prompt cache expired", "info") });
+    return true;
   };
 
-  const applyWhenCacheExpires = (ctx: ExtensionContext) => {
-    clearTimeout(timer);
-    // A refresh may finish while the summary is running. Check again when it's ready.
-    const expiry = idleCacheExpiry(ctx);
-    if (expiry === undefined) return;
-    const wait = expiry - Date.now();
-    if (wait > 0) {
-      timer = setTimeout(() => applyWhenCacheExpires(ctx), wait);
-      timer.unref();
-      return;
-    }
-    ctx.compact({ onComplete: () => ctx.ui.notify("Compacted the idle session because its prompt cache expired", "info") });
-  };
-
-  pi.on("agent_settled", (_event, ctx) => applyWhenCacheExpires(ctx));
+  pi.on("agent_settled", (_event, ctx) => { scheduleIdleCompaction(ctx); });
   pi.on("cache_warming_decision", (_event, ctx) => {
-    if (idleCacheExpiry(ctx) !== undefined) return { action: "stop" };
+    if (scheduleIdleCompaction(ctx)) return { action: "stop" };
   });
-  // A cancelled compaction can reuse the background summary, but not a fresh foreground one.
-  const notSaved = () => {
-    if (proposed && proposed !== job?.ready) recordUnused(proposed, "unsaved summary");
-    proposed = undefined;
+  // Only a fresh, unsaved call needs separate accounting on failure. A background summary remains reusable.
+  const accountForeground = (saved = false) => {
+    if (!saved && foreground) recordUnused(foreground, "unsaved summary");
+    foreground = undefined;
   };
-  pi.on("session_compact_failed", notSaved);
-  // Rename once Pi has saved the compaction, so every name this extension sets is on record.
+  pi.on("session_compact_failed", () => accountForeground());
   pi.on("session_compact", (event, ctx) => {
-    const details = event.compactionEntry.details as { compactor?: string; sessionName?: string } | undefined;
-    const ours = details?.compactor === "pi-tiny-compact";
-    if (!ours) notSaved();
-    reset(ctx, proposed);
+    const details = event.compactionEntry.details as Details | undefined;
+    const ours = details?.compactor === COMPACTOR;
+    clearBackground(ctx, ours && !foreground);
+    accountForeground(ours);
+    // Rename once Pi has saved the compaction, so every name this extension sets is on record.
     if (ours && details.sessionName) pi.setSessionName(details.sessionName);
   });
-  pi.on("session_tree", (_event, ctx) => reset(ctx));
-  pi.on("session_shutdown", (_event, ctx) => reset(ctx));
+  pi.on("session_tree", (_event, ctx) => clearBackground(ctx));
+  pi.on("session_shutdown", (_event, ctx) => clearBackground(ctx));
 }

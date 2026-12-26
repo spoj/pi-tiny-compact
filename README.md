@@ -16,7 +16,7 @@ It needs Pi 1.5.1 or later. Pi 1.8+ also counts unused summary calls in session 
 
 A summary replays the input of the last model request with one user message appended, asking for a summary. It uses Pi's projected conversation, including the system prompt, tools and prior summaries, and respects `images.blockImages`, `thinkingBudgets` and `transport`. With the same model and thinking level, the provider can reuse the cached prefix. The summary replaces everything before the last response; that response and everything after it stay verbatim.
 
-When the context comes within `keepRecentTokens` of Pi's compaction threshold, the extension writes a summary in the background, and the footer shows `compact:running`, then `compact:ready`. When the threshold triggers, the ready summary applies instantly, and the conversation since it started, about `keepRecentTokens`, stays verbatim. If it is still running, compaction waits for it; Esc stops waiting, and it keeps running for the next attempt. If it failed, or there is none, compaction writes one then. It also writes a fresh summary if another extension edited the summarized history or compacted it in the meantime. Edits to retained messages don't invalidate the summary.
+When the context comes within `keepRecentTokens` of Pi's compaction threshold, the extension writes a summary in the background, and the footer shows `compact:running`, then `compact:ready`. When the threshold triggers, the ready summary applies instantly, and the conversation since it started, about `keepRecentTokens`, stays verbatim. If it is still running, compaction waits for it; Esc stops waiting, and it keeps running for the next attempt. If it failed, or there is none, compaction writes one then. A newer compaction or an edit to the projected prefix invalidates the background summary. Edits to retained messages or to raw history already replaced by a previous compaction do not change that prefix.
 
 Summary requests that fail transiently are retried per Pi's `retry` settings. If a summary still fails, the compaction is cancelled with a warning, and Pi's own compaction never runs. At the threshold, Pi tries again on the next turn; after a context overflow, the run stops, so run `/compact`, then continue.
 
@@ -62,7 +62,7 @@ Pi's idle cache warming (`cacheWarming: "idle"`, the default) would keep refresh
 
 `/resume` lists a session by its name, or else by its first message, which a session long enough to compact has usually drifted from. So each compaction (automatic, idle, or `/compact`) names the session with its summary's title line, which costs no extra request. The footer and terminal title show the name too.
 
-A name you set with `/name` or `--name` is never replaced: the extension renames only a session that has no name or still has the name it set last. Compaction entries record the names it sets, so this holds across restarts.
+A name you set with `/name` or `--name` is kept, even if you set it to the same text as the last automatic title. The extension renames only a session with no name or a name it set itself. It uses the recorded names and compactions to tell the difference across restarts.
 
 ## Session entries
 

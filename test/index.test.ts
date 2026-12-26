@@ -215,6 +215,34 @@ test("edits to the retained suffix, including recovery omissions, leave a summar
   assert.equal(s.requests.length, 1);
 });
 
+test("edits to already compacted raw entries do not discard a reusable summary", async () => {
+  const s = session();
+  const previous = { type: "compaction", id: "old", summary: "Older history" };
+  s.state.branch.splice(4, 0, previous);
+  s.state.entries.splice(0, 2, { sourceEntry: previous, messages: [{ role: "compactionSummary", summary: previous.summary }] });
+  s.turnEnd(210_000);
+  await s.reply("Keep this");
+  s.state.branch.push({ type: "context_edit", targetId: "u", replacement: null });
+  assert.match((await s.compact()).compaction.summary, /Keep this/);
+  assert.equal(s.requests.length, 1);
+});
+
+test("restoring a previously omitted prefix entry invalidates the background summary", async () => {
+  const s = session();
+  s.state.entries[1] = { ...lastRequest[1], messages: [] };
+  s.state.branch.push({ type: "context_edit", targetId: "u", replacement: null });
+  s.turnEnd(210_000);
+  await s.reply("Without the user message");
+
+  s.state.entries[1] = lastRequest[1];
+  s.state.branch.push({ type: "context_edit", targetId: "u", replacement: { content: "u" } });
+  const compacting = s.compact();
+  assert.equal(s.requests.length, 2);
+  await s.reply("With the user message");
+  assert.match((await compacting).compaction.summary, /With the user message/);
+  assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
+});
+
 test("an intervening boundary compaction cancels stale work without waiting for it", async () => {
   const s = session();
   s.turnEnd(210_000);
@@ -260,6 +288,11 @@ test("renames only a session with no name or the name it set last, also after re
   );
 
   assert.equal(await compact([{ type: "session_info", name: "From --name" }], "# Auth flow\n## Goal"), "From --name");
+
+  const reaffirmed: any[] = [];
+  assert.equal(await compact(reaffirmed, "# Auth flow"), "Auth flow");
+  reaffirmed.push({ type: "session_info", name: "Auth flow" });
+  assert.equal(await compact(reaffirmed, "# Login bug"), "Auth flow");
 });
 
 test("without a background summary, writes one now the same way, which fits even after an overflow", async () => {
@@ -347,6 +380,19 @@ test("a rejected foreground summary counts once; a rejected background summary i
   assert.deepEqual(s.file.map((entry) => entry.type), ["usage"]);
   assert.match((await s.compact()).compaction.summary, /Background/);
   assert.deepEqual(s.file.map((entry) => entry.type), ["usage", "compaction"]);
+});
+
+test("a successful compaction from another extension counts both unused calls without renaming", async () => {
+  const s = session();
+  s.turnEnd(210_000);
+  await s.reply("Background");
+  const focused = s.prepare({ customInstructions: "focus" });
+  await s.reply("Foreground");
+  await focused;
+  s.handlers.session_compact({ compactionEntry: { details: { sessionName: "Not ours" } } }, s.ctx);
+  assert.deepEqual(s.file.map((entry) => entry.note), ["discarded background summary", "unsaved summary"]);
+  assert.equal(s.state.status, undefined);
+  assert.equal(s.ctx.sessionManager.getSessionName(), undefined);
 });
 
 test("waits for a running summary; Esc stops waiting but keeps it running", async () => {
@@ -471,6 +517,18 @@ test("stops Pi's idle cache warming once a summary is ready to apply", async (t)
   s.state.idle = true;
   s.settings.compaction.enabled = false;
   assert.equal(decide(), undefined);
+});
+
+test("stopping idle warming also schedules compaction at expiry", async (t) => {
+  const s = idle(t);
+  s.state.idle = false;
+  await s.reply("Summary");
+  s.state.idle = true;
+  assert.deepEqual(s.handlers.cache_warming_decision({}, s.ctx), { action: "stop" });
+  t.mock.timers.tick(299_999);
+  assert.equal(s.state.compactions, 0);
+  t.mock.timers.tick(1);
+  assert.equal(s.state.compactions, 1);
 });
 
 test("times the idle prompt cache from when the last request was sent, not when its response finished", async (t) => {
