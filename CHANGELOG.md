@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.3]
 
 - Use Codex's handoff prompt instead of requiring fixed summary sections. Session titles and transcript links stay the same.
 - Track background summaries by their replayed prefix; edits to already compacted history no longer discard them. Idle warming stops only alongside scheduling the ready summary for cache expiry.
