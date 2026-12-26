@@ -531,6 +531,18 @@ test("stopping idle warming also schedules compaction at expiry", async (t) => {
   assert.equal(s.state.compactions, 1);
 });
 
+test("stopping idle warming after expiry defers compaction until after the decision returns", async (t) => {
+  const s = idle(t);
+  s.state.idle = false;
+  await s.reply("Summary");
+  t.mock.timers.tick(300_000);
+  s.state.idle = true;
+  assert.deepEqual(s.handlers.cache_warming_decision({}, s.ctx), { action: "stop" });
+  assert.equal(s.state.compactions, 0);
+  t.mock.timers.tick(0);
+  assert.equal(s.state.compactions, 1);
+});
+
 test("times the idle prompt cache from when the last request was sent, not when its response finished", async (t) => {
   const s = idle(t);
   await s.reply("Summary");

@@ -194,9 +194,8 @@ export default function tinyCompact(pi: ExtensionAPI) {
     };
   });
 
-  // Both expiry and the decision to stop warming depend on an applicable summary and a known cache lifetime.
-  const scheduleIdleCompaction = (ctx: ExtensionContext) => {
-    clearTimeout(timer);
+  // Remaining ms until the idle prompt cache expires, or undefined if idle compaction does not apply.
+  const idleCompactionWait = (ctx: ExtensionContext): number | undefined => {
     const selected = ctx.model;
     if (!background || !ctx.isIdle() || pi.getSettings().compaction?.enabled === false || !selected) return;
     const branch = ctx.sessionManager.getBranch();
@@ -215,15 +214,23 @@ export default function tinyCompact(pi: ExtensionAPI) {
     // Pi records refreshes under the served model ID, which may differ from the selected one.
     const warm = branch.slice(last + 1).findLast((entry) => entry.type === "usage" && entry.kind === "cache_warm" &&
       entry.provider === provider && entry.model === (responseModel ?? model));
-    const wait = (warm ? Date.parse(warm.timestamp) : timestamp) + ttl - Date.now();
-    if (wait > 0) timer = setTimeout(() => scheduleIdleCompaction(ctx), wait).unref();
+    return (warm ? Date.parse(warm.timestamp) : timestamp) + ttl - Date.now();
+  };
+
+  // Both expiry and the decision to stop warming depend on an applicable summary and a known cache lifetime.
+  const scheduleIdleCompaction = (ctx: ExtensionContext, immediate = true) => {
+    clearTimeout(timer);
+    const wait = idleCompactionWait(ctx);
+    if (wait === undefined) return false;
+    if (wait > 0 || !immediate) timer = setTimeout(() => scheduleIdleCompaction(ctx), Math.max(0, wait)).unref();
     else ctx.compact({ onComplete: () => ctx.ui.notify("Compacted the idle session because its prompt cache expired", "info") });
     return true;
   };
 
   pi.on("agent_settled", (_event, ctx) => { scheduleIdleCompaction(ctx); });
   pi.on("cache_warming_decision", (_event, ctx) => {
-    if (scheduleIdleCompaction(ctx)) return { action: "stop" };
+    // Never fire ctx.compact() synchronously inside Pi's warming decision; arm the timer instead.
+    if (scheduleIdleCompaction(ctx, false)) return { action: "stop" };
   });
   // Only a fresh, unsaved call needs separate accounting on failure. A background summary remains reusable.
   const accountForeground = (saved = false) => {
